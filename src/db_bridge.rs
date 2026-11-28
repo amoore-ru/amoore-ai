@@ -175,12 +175,12 @@ impl DbBridge {
     }
 
     /// Фоновый пульс: раз в 5 минут, после неудачи — через минуту.
-    pub fn spawn_heartbeat_loop(self: &std::sync::Arc<Self>) {
+    pub fn spawn_heartbeat_loop(self: std::sync::Arc<Self>) {
         if !self.enabled() {
             tracing::info!("supabase не настроен: heartbeat отключён");
             return;
         }
-        let db = self.clone();
+        let db = self;
         tokio::spawn(async move {
             loop {
                 let ok = db.heartbeat().await;

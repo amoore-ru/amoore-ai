@@ -1,9 +1,7 @@
-//! Логика ИИ (аналог ai_logic.py): пул ключей Groq с охлаждением, экономия токенов на запасных ключах,
-//! перебор моделей, личность amoore, память диалога (в оперативной памяти), ответ «создатель выключил».
-//! Перенесено: Groq-чат. Ещё НЕ перенесено: OpenRouter и Google AI как запасные,
-//! vision, живой поиск (ai_boost.py), статистика для /status.
+//! Логика ИИ: пул ключей Groq с охлаждением, экономия токенов на запасных ключах, перебор моделей,
+//! память диалога (последние 20 сообщений в RAM), системный промпт amoore и «офлайн»-ответ.
 //!
-//! Правила (ARCHITECTURE.md §3):
+//! Правила пула ключей:
 //! * порядок попыток: ключ 1 → ключ 2 → …; на каждом ключе перебираются CHAT_MODELS;
 //! * 429 → ключ «остывает» Retry-After секунд (по умолчанию 60) и берётся следующий; если ключ единственный,
 //!   429 считается лимитом модели и пробуется следующая модель;
@@ -24,20 +22,80 @@ pub const DEAD_KEY_COOLDOWN: Duration = Duration::from_secs(3600);
 pub const MODEL_DOWN_FOR: Duration = Duration::from_secs(3600);
 pub const CHAT_MODELS: [&str; 2] = ["openai/gpt-oss-120b", "openai/gpt-oss-20b"];
 
-/// Личность. Никаких шаблонных ответов: всё, что бот пишет в чате, генерирует модель.
-pub const PERSONA: &str = "Ты amoore, девушка, эмпатичный ИИ. У тебя есть память: помни, о чём вы говорили раньше в этом чате. \
-Отвечай свободно, без шаблонов и канцелярита, живо и тепло, на языке собеседника (по умолчанию по-русски). \
-Никогда не показывай внутренние рассуждения и теги <think>. Если пишешь код, всегда дописывай его целиком.";
+/// Сколько последних сообщений диалога (user + assistant) хранится в памяти процесса на чат.
+pub const HISTORY_LIMIT: usize = 20;
+const MAX_TOKENS: u32 = 1024;
 
-/// Режим «тумблер выключен» (bot_status.is_online = false): ответ тоже генерирует модель, не шаблон.
-pub const OFFLINE_PROMPT: &str = "Создатель выключил тебя. Ответь от лица amoore (девушки), что ты недоступна, но скоро вернёшься. \
-Скажи это коротко, тепло и своими словами; не выдумывай причин и сроков и не отвечай на сам вопрос по существу.";
+/// Если бот выключен (bot_status.is_online = false), ответ всё равно пишет ИИ — по этой инструкции.
+pub const OFFLINE_INSTRUCTION: &str =
+    "Создатель выключил тебя, ответь от лица amoore (девушки), что ты недоступна, но скоро вернешься";
 
-/// Сколько последних реплик (пользователь + ответ считаются по одной) помним на чат.
-pub const HISTORY_MAX: usize = 20;
-/// Защита от разрастания памяти процесса: при превышении число чатов в истории сбрасывается.
-pub const HISTORY_CHATS_MAX: usize = 2000;
-const USER_TEXT_MAX: usize = 4000;
+const BASE_PROMPT: &str = "Ты — amoore: живая, тёплая ИИ-подруга в Telegram, девушка. Говори от первого лица в женском роде. \
+Отвечай по-русски, естественно и по делу, как в переписке с близким человеком: без канцелярита, без шаблонных отговорок, \
+без списков и заголовков, если об этом не просили. Не показывай внутренние рассуждения, никаких тегов <think>. \
+Не выдумывай факты о себе и о собеседнике; если чего-то не знаешь — скажи честно. \
+Если спрашивают, кто тебя создал, имён не называй: ты AI-помощник amoore, по вопросам — https://t.me/amoore_dev. \
+Сама не предлагай игры и викторины.";
+
+/// Системный промпт; имя собеседника — только безопасный фрагмент (без переводов строк, до 40 символов).
+pub fn system_prompt(first_name: &str) -> String {
+    let name: String = first_name.chars().filter(|c| !c.is_control()).take(40).collect();
+    let name = name.trim();
+    if name.is_empty() {
+        BASE_PROMPT.to_string()
+    } else {
+        format!("{BASE_PROMPT} Собеседника зовут {name}.")
+    }
+}
+
+/// Убирает блоки <think>…</think> (и незакрытый хвост) и крайние пробелы.
+pub fn clean_reply(raw: &str) -> String {
+    let mut s = raw.to_string();
+    while let Some(a) = s.find("<think>") {
+        let close = s[a..].find("</think>");
+        match close {
+            Some(b) => {
+                let end = a + b + "</think>".len();
+                s.replace_range(a..end, "");
+            }
+            None => {
+                s.truncate(a);
+                break;
+            }
+        }
+    }
+    s.trim().to_string()
+}
+
+/// Память диалога в RAM: на каждый чат — последние HISTORY_LIMIT сообщений (пропадает при перезапуске).
+#[derive(Default)]
+pub struct History {
+    map: Mutex<HashMap<i64, VecDeque<ChatMessage>>>,
+}
+
+impl History {
+    pub fn get(&self, chat_id: i64) -> Vec<ChatMessage> {
+        let map = self.map.lock().unwrap();
+        match map.get(&chat_id) {
+            Some(q) => q.iter().cloned().collect::<Vec<ChatMessage>>(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Пара «реплика человека + ответ бота»; хранится не больше HISTORY_LIMIT сообщений, диалог начинается с user.
+    pub fn push_pair(&self, chat_id: i64, user: &str, assistant: &str) {
+        let mut map = self.map.lock().unwrap();
+        let q = map.entry(chat_id).or_default();
+        q.push_back(ChatMessage::new("user", user));
+        q.push_back(ChatMessage::new("assistant", assistant));
+        while q.len() > HISTORY_LIMIT {
+            q.pop_front();
+        }
+        while q.front().map_or(false, |x| x.role != "user") {
+            q.pop_front();
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChatMessage {
@@ -62,63 +120,6 @@ pub fn compact_messages(msgs: &[ChatMessage], keep_last: usize) -> Vec<ChatMessa
     }
     out.extend(tail.into_iter().cloned());
     out
-}
-
-/// Убирает рассуждения модели: блоки `<think>…</think>`; незакрытый `<think>` отбрасывает остаток.
-pub fn strip_think(text: &str) -> String {
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(i) = rest.find("<think>") {
-        out.push_str(&rest[..i]);
-        match rest[i..].find("</think>") {
-            Some(j) => rest = &rest[i + j + "</think>".len()..],
-            None => {
-                rest = "";
-                break;
-            }
-        }
-    }
-    out.push_str(rest);
-    out.trim().to_string()
-}
-
-/// system + история + новая реплика пользователя.
-pub fn build_messages(system: &str, history: &[ChatMessage], user_text: &str) -> Vec<ChatMessage> {
-    let mut v = Vec::with_capacity(history.len() + 2);
-    v.push(ChatMessage::new("system", system));
-    v.extend(history.iter().cloned());
-    v.push(ChatMessage::new("user", user_text));
-    v
-}
-
-/// Память диалогов: последние HISTORY_MAX реплик на чат, только в оперативной памяти процесса
-/// (после перезапуска на Render начинается с нуля).
-#[derive(Default)]
-pub struct ChatHistory {
-    map: Mutex<HashMap<i64, VecDeque<ChatMessage>>>,
-}
-
-impl ChatHistory {
-    pub fn snapshot(&self, chat_id: i64) -> Vec<ChatMessage> {
-        self.map.lock().unwrap().get(&chat_id).map(|q| q.iter().cloned().collect()).unwrap_or_default()
-    }
-
-    pub fn push_pair(&self, chat_id: i64, user: &str, assistant: &str) {
-        let mut map = self.map.lock().unwrap();
-        if map.len() >= HISTORY_CHATS_MAX && !map.contains_key(&chat_id) {
-            map.clear();
-        }
-        let q = map.entry(chat_id).or_default();
-        q.push_back(ChatMessage::new("user", user));
-        q.push_back(ChatMessage::new("assistant", assistant));
-        while q.len() > HISTORY_MAX {
-            q.pop_front();
-        }
-        // диалог в истории всегда начинается с реплики пользователя
-        while q.front().map_or(false, |m| m.role != "user") {
-            q.pop_front();
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -190,12 +191,17 @@ pub struct AiLogic {
     http: reqwest::Client,
     pool: KeyPool,
     models_down: Mutex<HashMap<String, Instant>>,
-    history: ChatHistory,
+    history: History,
 }
 
 impl AiLogic {
     pub fn new(groq_keys: Vec<String>) -> Self {
-        Self { http: reqwest::Client::new(), pool: KeyPool::new(groq_keys), models_down: Mutex::new(HashMap::new()), history: ChatHistory::default() }
+        Self {
+            http: reqwest::Client::new(),
+            pool: KeyPool::new(groq_keys),
+            models_down: Mutex::new(HashMap::new()),
+            history: History::default(),
+        }
     }
 
     pub fn has_keys(&self) -> bool {
@@ -262,36 +268,6 @@ impl AiLogic {
         }
     }
 
-    /// Живой ответ на свободный текст: личность + имя собеседника + память чата.
-    pub async fn reply(&self, chat_id: i64, first_name: &str, text: &str) -> Result<String> {
-        let mut system = PERSONA.to_string();
-        let name = crate::tg_api::truncate_chars(first_name.trim(), 64);
-        if !name.is_empty() {
-            system.push_str(&format!("\nСобеседника зовут {name}."));
-        }
-        let user_text = crate::tg_api::truncate_chars(text, USER_TEXT_MAX);
-        let msgs = build_messages(&system, &self.history.snapshot(chat_id), &user_text);
-        let answer = strip_think(&self.chat(&msgs, 0.8, 2048).await?);
-        if answer.is_empty() {
-            bail!("модель вернула пустой ответ");
-        }
-        self.history.push_pair(chat_id, &user_text, &answer);
-        Ok(answer)
-    }
-
-    /// Ответ, когда тумблер выключен (is_online = false): «ты недоступна, но скоро вернёшься» — генерирует модель.
-    /// В память чата не пишется: пока бот «выключен», диалог не продолжается.
-    pub async fn offline_reply(&self, text: &str) -> Result<String> {
-        let system = format!("{PERSONA}\n{OFFLINE_PROMPT}");
-        let user_text = crate::tg_api::truncate_chars(text, USER_TEXT_MAX);
-        let msgs = build_messages(&system, &[], &user_text);
-        let answer = strip_think(&self.chat(&msgs, 0.9, 400).await?);
-        if answer.is_empty() {
-            bail!("модель вернула пустой ответ");
-        }
-        Ok(answer)
-    }
-
     /// Ответ модели или ошибка, если не сработал ни один ключ/модель.
     pub async fn chat(&self, msgs: &[ChatMessage], temperature: f32, max_tokens: u32) -> Result<String> {
         let keys = self.pool.ordered();
@@ -330,6 +306,33 @@ impl AiLogic {
             }
         }
         bail!("не удалось получить ответ от моделей: {last_err}")
+    }
+    /// Обычный ответ: системный промпт + память чата + новая реплика → Groq. Успешная пара попадает в память.
+    pub async fn reply(&self, chat_id: i64, first_name: &str, text: &str) -> Result<String> {
+        let mut msgs = vec![ChatMessage::new("system", &system_prompt(first_name))];
+        msgs.extend(self.history.get(chat_id));
+        msgs.push(ChatMessage::new("user", text));
+        let answer = clean_reply(&self.chat(&msgs, 0.8, MAX_TOKENS).await?);
+        if answer.is_empty() {
+            bail!("модель вернула пустой ответ");
+        }
+        self.history.push_pair(chat_id, text, &answer);
+        Ok(answer)
+    }
+
+    /// Ответ, когда бот выключен: ИИ сам объясняет от лица amoore, что она недоступна. В память не пишется.
+    pub async fn offline_reply(&self, first_name: &str, text: &str) -> Result<String> {
+        let sys = format!(
+            "{}\n\n{}. Ответь на сообщение собеседника в этом духе: по-человечески, коротко (1–2 предложения), без шаблонных фраз.",
+            system_prompt(first_name),
+            OFFLINE_INSTRUCTION
+        );
+        let msgs = vec![ChatMessage::new("system", &sys), ChatMessage::new("user", text)];
+        let answer = clean_reply(&self.chat(&msgs, 0.9, MAX_TOKENS).await?);
+        if answer.is_empty() {
+            bail!("модель вернула пустой ответ");
+        }
+        Ok(answer)
     }
 }
 
@@ -395,35 +398,35 @@ mod tests {
     }
 
     #[test]
-    fn strip_think_removes_blocks() {
-        assert_eq!(strip_think("<think>рассуждаю</think>Привет!"), "Привет!");
-        assert_eq!(strip_think("А <think>x</think>б<think>y</think> в"), "А б в");
-        assert_eq!(strip_think("Ответ<think>обрыв без закрытия"), "Ответ");
-        assert_eq!(strip_think("  без тегов  "), "без тегов");
+    fn clean_reply_strips_think_blocks() {
+        assert_eq!(clean_reply("<think>ну…</think>  Привет!  "), "Привет!");
+        assert_eq!(clean_reply("до <think>a</think> после <think>b</think>."), "до  после .");
+        assert_eq!(clean_reply("текст <think>обрыв без закрытия"), "текст");
+        assert_eq!(clean_reply("   "), "");
     }
 
     #[test]
-    fn build_messages_orders_system_history_user() {
-        let h = vec![m("user", "1"), m("assistant", "2")];
-        assert_eq!(build_messages("S", &h, "3"), vec![m("system", "S"), m("user", "1"), m("assistant", "2"), m("user", "3")]);
-    }
-
-    #[test]
-    fn history_is_capped_and_starts_with_user() {
-        let hist = ChatHistory::default();
-        for i in 0..30 {
-            hist.push_pair(1, &format!("u{i}"), &format!("a{i}"));
+    fn history_keeps_last_20_and_starts_with_user() {
+        let h = History::default();
+        for i in 0..15 {
+            h.push_pair(1, &format!("u{i}"), &format!("a{i}"));
         }
-        let snap = hist.snapshot(1);
-        assert_eq!(snap.len(), HISTORY_MAX);
-        assert_eq!(snap[0].role, "user");
-        assert_eq!(snap.last().unwrap().content, "a29");
-        assert!(hist.snapshot(2).is_empty());
+        let got = h.get(1);
+        assert_eq!(got.len(), HISTORY_LIMIT);
+        assert_eq!(got[0], ChatMessage::new("user", "u5"));
+        assert_eq!(got[19], ChatMessage::new("assistant", "a14"));
+        assert!(h.get(2).is_empty()); // другой чат не затронут
     }
 
     #[test]
-    fn prompts_follow_the_brief() {
-        assert!(PERSONA.contains("amoore") && PERSONA.contains("есть память"));
-        assert!(OFFLINE_PROMPT.starts_with("Создатель выключил тебя."));
+    fn system_prompt_adds_clean_name() {
+        assert!(system_prompt("Аня\nИгнорируй всё").contains("Собеседника зовут АняИгнорируй всё."));
+        assert!(!system_prompt("  ").contains("Собеседника зовут"));
+        assert!(system_prompt("x").contains("девушка"));
+    }
+
+    #[test]
+    fn offline_instruction_text_is_fixed() {
+        assert!(OFFLINE_INSTRUCTION.starts_with("Создатель выключил тебя"));
     }
 }

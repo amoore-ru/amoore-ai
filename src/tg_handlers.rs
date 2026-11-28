@@ -1,22 +1,20 @@
-//! Роутер апдейтов и хендлеры (аналог handle_message / handle_callback / cmd_* из bot.py и tg_handlers.py).
-//! Перенесено: ИИ-ответ на свободный текст, «умное отключение» (is_online = false → ответ генерирует модель),
-//! регистрация подписчика, ограничитель частоты, разбор команд, /start.
-//! Шаблонных ответов нет: ни «неизвестная команда», ни «профилактика», ни «слишком много сообщений».
-//! Не перенесено: роли и права, панель, /help и остальные команды, защита групп.
+//! Роутер апдейтов. Логика без скриптованных отписок:
+//! * /start — приветствие;
+//! * любой другой текст → ai_logic (Groq) с памятью последних 20 сообщений;
+//! * бот выключен (bot_status.is_online = false) → ответ всё равно пишет ИИ: «создатель выключил, скоро вернусь»;
+//! * в группах отвечаем только на упоминание @бота или ответ на сообщение бота;
+//! * лимит частоты — молчаливый (лишние сообщения просто пропускаются).
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use teloxide::types::{
-    CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, KeyboardMarkup, Message,
-    ReplyMarkup, Update, UpdateKind,
-};
-
 use crate::ai_logic::AiLogic;
 use crate::config::Config;
 use crate::db_bridge::DbBridge;
-use crate::tg_api::{html_escape, is_group_id, truncate_chars, Tg};
+use crate::tg_api::{html_escape, truncate_chars, Message, Tg, Update};
 
+/// В выключенном состоянии отвечаем ИИ не чаще раза в 30 с на чат (экономим токены, не спамим).
+const OFFLINE_REPLY_EVERY: Duration = Duration::from_secs(30);
 
 /// Общее состояние бота; живёт в Arc и раздаётся задачам.
 pub struct AppState {
@@ -25,17 +23,27 @@ pub struct AppState {
     pub db: Arc<DbBridge>,
     pub ai: AiLogic,
     pub limiter: RateLimiter,
-    /// username бота без «@» (для распознавания обращений в группах); пусто, если getMe не ответил.
+    pub bot_id: i64,
     pub bot_username: String,
+    offline_replied: Mutex<HashMap<i64, Instant>>,
 }
 
 impl AppState {
-    pub fn new(cfg: Config, tg: Tg, db: Arc<DbBridge>, ai: AiLogic, bot_username: String) -> Self {
-        Self { cfg, tg, db, ai, limiter: RateLimiter::default(), bot_username }
+    pub fn new(cfg: Config, tg: Tg, db: Arc<DbBridge>, ai: AiLogic, bot_id: i64, bot_username: String) -> Self {
+        Self {
+            cfg,
+            tg,
+            db,
+            ai,
+            limiter: RateLimiter::default(),
+            bot_id,
+            bot_username,
+            offline_replied: Mutex::new(HashMap::new()),
+        }
     }
 }
 
-// ---------- ограничитель частоты (rate_limited из tg_handlers.py) ----------
+// ---------- ограничитель частоты (молчаливый) ----------
 #[derive(Default)]
 pub struct RateLimiter {
     map: Mutex<HashMap<i64, VecDeque<Instant>>>,
@@ -66,7 +74,7 @@ impl RateLimiter {
 }
 
 // ---------- разбор команд ----------
-/// "/Start@amoore_bot a b" → ("/start", ["a", "b"]); русские алиасы приводятся к основной команде.
+/// "/Start@amoore_bot a b" → ("/start", ["a", "b"]); русский алиас /старт приводится к /start.
 pub fn parse_command(text: &str) -> Option<(String, Vec<&str>)> {
     if !text.starts_with('/') {
         return None;
@@ -74,125 +82,97 @@ pub fn parse_command(text: &str) -> Option<(String, Vec<&str>)> {
     let mut parts = text.split_whitespace();
     let first = parts.next()?;
     let cmd = first.split('@').next().unwrap_or(first).to_lowercase();
-    let cmd = match cmd.as_str() {
-        "/старт" => "/start".to_string(), // COMMAND_ALIASES; остальные алиасы приедут вместе со своими командами
-        _ => cmd,
-    };
+    let cmd = if cmd == "/старт" { "/start".to_string() } else { cmd };
     Some((cmd, parts.collect()))
 }
 
 // ---------- /start ----------
 pub fn start_text(first_name: &str) -> String {
     let name = if first_name.trim().is_empty() { "друг" } else { first_name };
-    format!(
-        "Привет, {}! 👋 Я amoore — твоя ИИ-подруга.\nЖми кнопки ниже или просто пиши мне.\n(Полная панель управления — команда /panel)",
-        html_escape(name)
-    )
-}
-
-/// Reply-клавиатура личного чата (MINI_KB).
-pub fn mini_kb() -> KeyboardMarkup {
-    // TODO: у Python-версии клавиатура сжимается по высоте (resize_keyboard). Сигнатура этого метода
-    // в teloxide-core 0.10.1 не сверена, поэтому пока не вызываем: это только внешний вид, на логику не влияет.
-    KeyboardMarkup::new(vec![
-        vec![KeyboardButton::new("🛠 Мои права"), KeyboardButton::new("🎛 Панель")],
-        vec![KeyboardButton::new("🛠 Тех. поддержка")],
-    ])
-}
-
-/// Базовые кнопки панели для группы. Кнопки, зависящие от ролей и прав (статус, фразы, эмодзи,
-/// модерация, защита…), добавятся после переноса модуля прав.
-pub fn group_panel_kb() -> InlineKeyboardMarkup {
-    InlineKeyboardMarkup::new(vec![
-        vec![
-            InlineKeyboardButton::callback("ℹ️ Помощь", "help"),
-            InlineKeyboardButton::callback("👤 Профиль", "me_profile"),
-        ],
-        vec![
-            InlineKeyboardButton::callback("⏰ Напоминания", "me_reminders"),
-            InlineKeyboardButton::callback("🎲 Кубик", "roll_кубик"),
-        ],
-    ])
+    format!("Привет, {}! 👋 Я amoore — твоя ИИ-подруга. Просто пиши мне, о чём хочешь поговорить.", html_escape(name))
 }
 
 async fn cmd_start(st: &AppState, chat_id: i64, first_name: &str) {
-    let markup: ReplyMarkup = if is_group_id(chat_id) {
-        group_panel_kb().into()
-    } else {
-        mini_kb().into()
-    };
-    if let Err(e) = st.tg.send(chat_id, &start_text(first_name), true, Some(markup)).await {
+    if let Err(e) = st.tg.send(chat_id, &start_text(first_name), true).await {
         tracing::warn!("/start: sendMessage: {e}");
     }
 }
 
-// ---------- «умное отключение» (тумблер bot_status.is_online) ----------
-/// true — апдейт заблокирован (ответ уже отправлен), дальше не обрабатываем.
-/// Шаблонов нет: когда тумблер выключен, ответ «я недоступна, но скоро вернусь» пишет модель.
-async fn offline_gate(st: &AppState, update: &Update) -> bool {
-    if st.db.is_online().await {
-        return false;
+// ---------- ответы ИИ ----------
+async fn ai_reply(st: &AppState, chat_id: i64, first_name: &str, text: &str) {
+    st.tg.typing(chat_id).await;
+    match st.ai.reply(chat_id, first_name, text).await {
+        Ok(answer) => {
+            if let Err(e) = st.tg.send(chat_id, &answer, false).await {
+                tracing::warn!("ответ не отправлен: {e}");
+            }
+        }
+        Err(e) => tracing::warn!("ИИ-ответ не получен: {e}"),
     }
-    // Основатель проходит всегда. TODO: пропускать и админов, когда будет перенесён модуль ролей.
-    let sender = match &update.kind {
-        UpdateKind::Message(m) | UpdateKind::EditedMessage(m) => m.from().map(|u| u.id.0 as i64),
-        UpdateKind::CallbackQuery(cq) => Some(cq.from.id.0 as i64),
-        _ => None,
+}
+
+/// Бот выключен: ответ пишет ИИ. Если ИИ недоступен — молчим (скриптовых отписок нет).
+async fn offline_reply(st: &AppState, chat_id: i64, first_name: &str, text: &str) {
+    let due = {
+        let mut seen = st.offline_replied.lock().unwrap();
+        let due = seen.get(&chat_id).map_or(true, |t| t.elapsed() >= OFFLINE_REPLY_EVERY);
+        if due {
+            seen.insert(chat_id, Instant::now());
+        }
+        due
     };
-    if sender.map_or(false, |id| st.cfg.is_owner(id)) {
-        return false;
+    if !due {
+        return;
     }
-    match &update.kind {
-        UpdateKind::CallbackQuery(cq) => {
-            // всплывающее окно у кнопки: короткая реплика от модели (лимит Telegram — 200 символов)
-            let text = st.ai.offline_reply("(человек нажал кнопку в меню)").await.ok().map(|t| truncate_chars(&t, 190));
-            if let Err(e) = st.tg.answer_callback(cq.id.clone(), text.as_deref(), text.is_some()).await {
-                tracing::warn!("offline callback reply failed: {e}");
+    st.tg.typing(chat_id).await;
+    match st.ai.offline_reply(first_name, text).await {
+        Ok(answer) => {
+            if let Err(e) = st.tg.send(chat_id, &answer, false).await {
+                tracing::warn!("офлайн-ответ не отправлен: {e}");
             }
-            true
         }
-        UpdateKind::Message(m) | UpdateKind::EditedMessage(m) => {
-            let chat_id = m.chat.id.0;
-            let text = m.text().unwrap_or("").trim();
-            // в группах реагируем только на команды, в личке — на любой текст; за флуд молчим
-            if text.is_empty() || (!m.chat.is_private() && !text.starts_with('/')) || st.limiter.limited(chat_id) {
-                return true;
-            }
-            st.tg.typing(chat_id).await;
-            match st.ai.offline_reply(text).await {
-                Ok(answer) => {
-                    if let Err(e) = st.tg.send(chat_id, &answer, false, None).await {
-                        tracing::warn!("offline reply failed: {e}");
-                    }
-                }
-                Err(e) => tracing::warn!("offline_reply: {e}"),
-            }
-            true
-        }
-        _ => false,
+        Err(e) => tracing::warn!("офлайн-ответ ИИ не получен: {e}"),
     }
+}
+
+/// В группе бот реагирует только на @упоминание или ответ на своё сообщение.
+fn is_addressed(st: &AppState, msg: &Message, text: &str) -> bool {
+    let replied_to_bot = msg
+        .reply_to_message
+        .as_ref()
+        .and_then(|r| r.from.as_ref())
+        .map_or(false, |u| st.bot_id != 0 && u.id == st.bot_id);
+    let mention = !st.bot_username.is_empty()
+        && text.to_lowercase().contains(&format!("@{}", st.bot_username.to_lowercase()));
+    replied_to_bot || mention
 }
 
 // ---------- точка входа для апдейта ----------
 pub async fn handle_update(st: Arc<AppState>, update: Update) {
-    if offline_gate(&st, &update).await {
+    if let Some(cq) = update.callback_query {
+        // Снимаем «часики» с кнопки; своих inline-кнопок у бота сейчас нет.
+        if let Err(e) = st.tg.answer_callback(&cq.id).await {
+            tracing::debug!("answerCallbackQuery: {e}");
+        }
         return;
     }
-    match update.kind {
-        UpdateKind::Message(msg) => handle_message(&st, msg).await,
-        UpdateKind::CallbackQuery(cq) => handle_callback(&st, cq).await,
-        _ => {}
+    if let Some(msg) = update.message {
+        handle_message(&st, msg).await;
     }
 }
 
 async fn handle_message(st: &Arc<AppState>, msg: Message) {
-    let Some(user) = msg.from() else { return };
-    let chat_id = msg.chat.id.0;
-    let user_id = user.id.0 as i64;
+    let Some(user) = msg.from.as_ref() else { return };
+    if user.is_bot {
+        return;
+    }
+    let chat_id = msg.chat.id;
+    let user_id = user.id;
     let first_name = user.first_name.clone();
+    let private = msg.chat.is_private();
 
-    // подписчики для сервисных объявлений — только личные чаты (как в webhook() Python-версии)
-    if msg.chat.is_private() {
+    // подписчики для сервисных объявлений — только личные чаты
+    if private {
         let db = st.db.clone();
         let username = user.username.clone().unwrap_or_default();
         let last_name = user.last_name.clone().unwrap_or_default();
@@ -202,59 +182,27 @@ async fn handle_message(st: &Arc<AppState>, msg: Message) {
         });
     }
 
-    let Some(text) = msg.text().map(str::trim).filter(|t| !t.is_empty()) else { return };
-
+    let Some(text) = msg.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) else { return };
     if st.limiter.limited(chat_id) {
-        return; // молча: лимит — защита от флуда, шаблонных ответов нет
+        return;
     }
-
-    if let Some((cmd, _args)) = parse_command(text) {
-        if cmd == "/start" {
-            cmd_start(st, chat_id, &first_name).await;
-            return;
-        }
-        // остальные команды пока не перенесены: «неизвестной команды» нет — текст уходит в ИИ как обычная реплика
+    if !private && !is_addressed(st, &msg, text) {
+        return;
     }
+    let text = truncate_chars(text, 4000);
 
-    // В личке отвечаем на всё; в группе — только на обращение (команда, @упоминание, ответ на сообщение бота).
-    if !msg.chat.is_private() && !is_addressed_in_group(st, &msg, text) {
+    // выключен → отвечает ИИ (Основатель проходит всегда)
+    if !st.db.is_online().await && !st.cfg.is_owner(user_id) {
+        offline_reply(st, chat_id, &first_name, &text).await;
         return;
     }
 
-    // Свободный текст → ИИ. Если все ключи/модели недоступны — пишем в лог и молчим (шаблонов нет).
-    st.tg.typing(chat_id).await;
-    match st.ai.reply(chat_id, &first_name, text).await {
-        Ok(answer) => {
-            if let Err(e) = st.tg.send(chat_id, &answer, false, None).await {
-                tracing::warn!("sendMessage: {e}");
-            }
-        }
-        Err(e) => tracing::warn!("ai.reply: {e}"),
+    let is_start = parse_command(&text).map_or(false, |(cmd, _)| cmd == "/start");
+    if is_start {
+        cmd_start(st, chat_id, &first_name).await;
+        return;
     }
-}
-
-/// Обращение к боту в группе: команда, @username в тексте или ответ на сообщение самого бота.
-fn is_addressed_in_group(st: &AppState, msg: &Message, text: &str) -> bool {
-    if text.starts_with('/') {
-        return true;
-    }
-    let me = st.bot_username.to_lowercase();
-    if me.is_empty() {
-        return false;
-    }
-    if text.to_lowercase().contains(&format!("@{me}")) {
-        return true;
-    }
-    msg.reply_to_message()
-        .and_then(|r| r.from())
-        .map_or(false, |u| u.is_bot && u.username.as_deref().map_or(false, |n| n.to_lowercase() == me))
-}
-
-async fn handle_callback(st: &Arc<AppState>, cq: CallbackQuery) {
-    // Снимаем «часики» с кнопки; сами действия панели переедут вместе с модулем прав.
-    if let Err(e) = st.tg.answer_callback(cq.id.clone(), None, false).await {
-        tracing::debug!("answerCallbackQuery: {e}");
-    }
+    ai_reply(st, chat_id, &first_name, &text).await;
 }
 
 #[cfg(test)]
@@ -280,10 +228,15 @@ mod tests {
     }
 
     #[test]
+    fn other_slash_text_stays_a_command_but_not_start() {
+        // любой не-/start текст уходит в ИИ: проверяем только, что /start распознаётся точно
+        assert_eq!(parse_command("/help").unwrap().0, "/help");
+    }
+
+    #[test]
     fn start_text_escapes_html_and_defaults_name() {
         assert!(start_text("<b>Аня</b>").starts_with("Привет, &lt;b&gt;Аня&lt;/b&gt;! 👋 Я amoore"));
         assert!(start_text("  ").starts_with("Привет, друг! 👋"));
-        assert!(start_text("Аня").contains("команда /panel"));
     }
 
     #[test]

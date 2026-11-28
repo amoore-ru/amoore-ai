@@ -1,4 +1,4 @@
-//! amoore-ai-rust — точка входа. Принимает вебхук Telegram так же, как Flask-версия:
+//! amoore-ai-rust — точка входа. Принимает вебхук Telegram:
 //! POST /webhook (проверка X-Telegram-Bot-Api-Secret-Token), GET /health, GET /.
 mod ai_logic;
 mod config;
@@ -16,12 +16,10 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use teloxide::types::Update;
-
 use crate::ai_logic::AiLogic;
 use crate::config::Config;
 use crate::db_bridge::DbBridge;
-use crate::tg_api::Tg;
+use crate::tg_api::{Tg, Update};
 use crate::tg_handlers::{handle_update, AppState};
 
 /// Сравнение секрета за постоянное время (длина секрета не секретна).
@@ -72,19 +70,19 @@ async fn main() -> Result<()> {
     let ai = AiLogic::new(cfg.groq_keys.clone());
     let port = cfg.port;
 
-    let bot_username = match tg.username().await {
-        Some(u) => {
+    let (bot_id, bot_username) = match tg.me().await {
+        Some((id, u)) => {
             tracing::info!("бот: @{u}");
-            u
+            (id, u)
         }
         None => {
             tracing::warn!("getMe не ответил — проверьте TELEGRAM_BOT_TOKEN и сеть");
-            String::new()
+            (0, String::new())
         }
     };
-    db.spawn_heartbeat_loop();
+    db.clone().spawn_heartbeat_loop();
 
-    let state = Arc::new(AppState::new(cfg, tg, db, ai, bot_username));
+    let state = Arc::new(AppState::new(cfg, tg, db, ai, bot_id, bot_username));
     let app = Router::new()
         .route("/webhook", post(webhook))
         .route("/health", get(health))

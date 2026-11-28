@@ -1,100 +1,150 @@
-//! Транспорт Telegram (аналог tg_api.py). Тонкая обёртка над teloxide::Bot:
-//! тип чата по id, отправка с лимитом 4000 символов, ответ на callback, пинг.
-use std::time::Instant;
-use teloxide::prelude::*;
-use teloxide::types::{ChatAction, ParseMode, ReplyMarkup};
+//! Транспорт Telegram: минимальные типы апдейта и тонкий клиент Bot API на reqwest.
+//! Без teloxide: меньше зависимостей, нет привязки к версии чужого API, токен не попадает в логи.
+use std::time::{Duration, Instant};
 
-/// Группы и супергруппы имеют отрицательные id (как chat_type_of в bot.py).
-pub fn is_group_id(chat_id: i64) -> bool {
-    chat_id < 0
+use anyhow::{anyhow, Result};
+use reqwest::Client;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+// ---------- типы входящего апдейта (только нужные поля; остальное serde игнорирует) ----------
+#[derive(Debug, Clone, Deserialize)]
+pub struct User {
+    pub id: i64,
+    #[serde(default)]
+    pub is_bot: bool,
+    #[serde(default)]
+    pub first_name: String,
+    #[serde(default)]
+    pub last_name: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
 }
 
-/// Telegram режет сообщение на 4096; Python-бот обрезал до 4000 символов (не байт).
+#[derive(Debug, Clone, Deserialize)]
+pub struct Chat {
+    pub id: i64,
+    #[serde(rename = "type", default)]
+    pub kind: String,
+}
+
+impl Chat {
+    pub fn is_private(&self) -> bool {
+        self.kind == "private"
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Message {
+    pub chat: Chat,
+    #[serde(default)]
+    pub from: Option<User>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub reply_to_message: Option<Box<Message>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CallbackQuery {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Update {
+    #[serde(default)]
+    pub message: Option<Message>,
+    #[serde(default)]
+    pub callback_query: Option<CallbackQuery>,
+}
+
+// ---------- утилиты ----------
+/// Telegram режет сообщение на 4096; режем до 4000 символов (не байт).
 pub fn truncate_chars(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
-/// Экранирование для parse_mode=HTML (аналог html.escape: & < >).
+/// Экранирование для parse_mode=HTML (& < >).
 pub fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
+// ---------- клиент Bot API ----------
 #[derive(Clone)]
 pub struct Tg {
-    pub bot: Bot,
+    http: Client,
+    base: String,
 }
 
 impl Tg {
     pub fn new(token: &str) -> Self {
-        Self { bot: Bot::new(token) }
+        Self { http: Client::new(), base: format!("https://api.telegram.org/bot{token}") }
     }
 
-    /// Аналог send(chat_id, text, reply_markup, parse_mode) без режима «редактировать вместо отправки»
-    /// (он появится вместе с обработчиком callback).
-    pub async fn send(
-        &self,
-        chat_id: i64,
-        text: &str,
-        html: bool,
-        markup: Option<ReplyMarkup>,
-    ) -> Result<(), teloxide::RequestError> {
-        if text.is_empty() {
+    /// POST метод Bot API; в тексте ошибок URL (с токеном) отрезается.
+    async fn call(&self, method: &str, body: Value) -> Result<Value> {
+        let resp = self
+            .http
+            .post(format!("{}/{}", self.base, method))
+            .json(&body)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(|e| anyhow!("{}: {}", method, e.without_url()))?;
+        let status = resp.status();
+        let v: Value = resp
+            .json()
+            .await
+            .map_err(|e| anyhow!("{}: ответ не JSON: {}", method, e.without_url()))?;
+        if status.is_success() && v["ok"].as_bool() == Some(true) {
+            Ok(v["result"].clone())
+        } else {
+            let desc = truncate_chars(v["description"].as_str().unwrap_or(""), 200);
+            Err(anyhow!("{}: HTTP {} {}", method, status.as_u16(), desc))
+        }
+    }
+
+    /// Отправка текста (до 4000 символов). html=true → parse_mode=HTML (текст нужно экранировать самому).
+    pub async fn send(&self, chat_id: i64, text: &str, html: bool) -> Result<()> {
+        if text.trim().is_empty() {
             return Ok(());
         }
-        let mut req = self.bot.send_message(ChatId(chat_id), truncate_chars(text, 4000));
+        let mut body = json!({ "chat_id": chat_id, "text": truncate_chars(text, 4000) });
         if html {
-            req = req.parse_mode(ParseMode::Html);
+            body["parse_mode"] = json!("HTML");
         }
-        if let Some(m) = markup {
-            req = req.reply_markup(m);
-        }
-        req.await.map(|_| ())
+        self.call("sendMessage", body).await.map(|_| ())
     }
 
-    /// «печатает…»: ошибки не важны (чат мог закрыться), поэтому игнорируем.
+    /// «печатает…» — индикатор на время ответа ИИ; ошибки не важны.
     pub async fn typing(&self, chat_id: i64) {
-        let _ = self.bot.send_chat_action(ChatId(chat_id), ChatAction::Typing).await;
+        let _ = self.call("sendChatAction", json!({ "chat_id": chat_id, "action": "typing" })).await;
     }
 
-    /// В teloxide 0.13 (teloxide-core 0.10) id callback-запроса — обычная `String`;
-    /// отдельного типа `CallbackQueryId` ещё нет, поэтому принимаем `impl Into<String>`.
-    pub async fn answer_callback(
-        &self,
-        id: impl Into<String>,
-        text: Option<&str>,
-        show_alert: bool,
-    ) -> Result<(), teloxide::RequestError> {
-        let mut req = self.bot.answer_callback_query(id.into());
-        if let Some(t) = text {
-            req = req.text(t);
-        }
-        if show_alert {
-            req = req.show_alert(true);
-        }
-        req.await.map(|_| ())
+    /// Снять «часики» с inline-кнопки.
+    pub async fn answer_callback(&self, id: &str) -> Result<()> {
+        self.call("answerCallbackQuery", json!({ "callback_query_id": id })).await.map(|_| ())
     }
 
-    /// Аналог telegram_ping_ms(): время getMe в мс или None при ошибке.
-    pub async fn ping_ms(&self) -> Option<f64> {
+    /// getMe → (id, username) бота; None при ошибке.
+    pub async fn me(&self) -> Option<(i64, String)> {
         let t0 = Instant::now();
-        self.bot.get_me().await.ok()?;
-        Some(t0.elapsed().as_secs_f64() * 1000.0)
-    }
-
-    pub async fn username(&self) -> Option<String> {
-        self.bot.get_me().await.ok()?.username.clone()
+        match self.call("getMe", json!({})).await {
+            Ok(r) => {
+                tracing::debug!("getMe за {} мс", t0.elapsed().as_millis());
+                Some((r["id"].as_i64()?, r["username"].as_str().unwrap_or("").to_string()))
+            }
+            Err(e) => {
+                tracing::warn!("{e}");
+                None
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn group_ids_are_negative() {
-        assert!(is_group_id(-100123));
-        assert!(!is_group_id(42));
-    }
 
     #[test]
     fn truncates_by_chars_not_bytes() {
@@ -106,5 +156,38 @@ mod tests {
     #[test]
     fn escapes_html() {
         assert_eq!(html_escape("<b>&</b>"), "&lt;b&gt;&amp;&lt;/b&gt;");
+    }
+
+    #[test]
+    fn parses_private_message_update() {
+        let raw = r#"{"update_id":1,"message":{"message_id":5,"date":1,"chat":{"id":42,"type":"private","first_name":"Аня"},
+            "from":{"id":42,"is_bot":false,"first_name":"Аня","username":"anya"},"text":"привет"}}"#;
+        let u: Update = serde_json::from_str(raw).unwrap();
+        let m = u.message.unwrap();
+        assert!(m.chat.is_private());
+        assert_eq!(m.chat.id, 42);
+        assert_eq!(m.text.as_deref(), Some("привет"));
+        assert_eq!(m.from.unwrap().username.as_deref(), Some("anya"));
+    }
+
+    #[test]
+    fn parses_group_reply_and_callback() {
+        let raw = r#"{"update_id":2,"message":{"message_id":6,"chat":{"id":-100123,"type":"supergroup"},
+            "from":{"id":7,"is_bot":false,"first_name":"Боб"},"text":"ответ",
+            "reply_to_message":{"message_id":3,"chat":{"id":-100123,"type":"supergroup"},"from":{"id":99,"is_bot":true,"first_name":"amoore"},"text":"вопрос"}}}"#;
+        let u: Update = serde_json::from_str(raw).unwrap();
+        let m = u.message.unwrap();
+        assert!(!m.chat.is_private());
+        assert_eq!(m.reply_to_message.unwrap().from.unwrap().id, 99);
+
+        let cb = r#"{"update_id":3,"callback_query":{"id":"abc","from":{"id":1,"is_bot":false,"first_name":"X"},"data":"help"}}"#;
+        let u: Update = serde_json::from_str(cb).unwrap();
+        assert_eq!(u.callback_query.unwrap().id, "abc");
+    }
+
+    #[test]
+    fn unknown_update_kinds_parse_to_empty() {
+        let u: Update = serde_json::from_str(r#"{"update_id":9,"edited_message":{"message_id":1}}"#).unwrap();
+        assert!(u.message.is_none() && u.callback_query.is_none());
     }
 }
