@@ -1,66 +1,29 @@
-# Render Blueprint — amoore v6.4.0
-# Создание сервисов: New → Blueprint → подключить репозиторий
-# Подробная инструкция: см. DEPLOY_RENDER.md
-
+# Render Blueprint — amoore-ai-rust (v6.4.0).
+# Версия для репозитория, где в КОРНЕ лежит содержимое папки amoore-ai-rust/ (Dockerfile, Cargo.toml, src/) — рекомендуемый вариант.
+# Render → New → Blueprint → выбрать репозиторий → Apply. Секреты (sync: false) Render спросит при создании.
 services:
-  # Telegram-бот на Rust (вебхук + Groq) — основной бэкенд
   - type: web
     name: amoore-ai-rust
-    env: docker
-    repo: https://github.com/amoore/amoore.git  # замените на свой репозиторий
-    rootDir: amoore-ai-rust
-    dockerfilePath: Dockerfile
-    dockerContext: amoore-ai-rust
-    plan: starter
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: free
+    region: frankfurt
+    branch: main
+    healthCheckPath: /health
+    autoDeploy: true
     envVars:
-      - key: BOT_TOKEN
+      - key: TELEGRAM_BOT_TOKEN
         sync: false
+      - key: WEBHOOK_SECRET
+        sync: false          # латиница/цифры/_/- до 256 символов; тот же secret_token подставляется в setWebhook
       - key: GROQ_API_KEY
         sync: false
       - key: SUPABASE_URL
-        sync: false
+        sync: false          # https://<ref>.supabase.co  — без /rest/v1
       - key: SUPABASE_SERVICE_ROLE_KEY
         sync: false
-      - key: DATABASE_URL
+      - key: OWNER_ID
         sync: false
-      - key: WEBHOOK_SECRET
-        sync: false
-      - key: PORT
-        value: 8080
-    healthCheckPath: /health
-
-  # Админка «Mission Control» — статичный сайт
-  - type: web
-    name: amoore-dev
-    env: static
-    repo: https://github.com/amoore/amoore.git
-    rootDir: amoore-dev
-    plan: starter
-    buildCommand: "npm ci && npm run build"
-    staticPublishPath: dist/amoore-dev
-
-  # Студия конструктора сайтов — статичный сайт
-  - type: web
-    name: amoore-studio
-    env: static
-    repo: https://github.com/amoore/amoore.git
-    rootDir: amoore-studio
-    plan: starter
-    buildCommand: "npm ci && npm run build"
-    staticPublishPath: dist/amoore-studio
-
-  # Лендинг amoore — статичный сайт
-  - type: web
-    name: amoore-ru
-    env: static
-    repo: https://github.com/amoore/amoore.git
-    rootDir: amoore-ru
-    plan: starter
-    buildCommand: "npm ci && npm run build"
-    staticPublishPath: dist/amoore-ru
-
-databases:
-  - name: amoore-supabase
-    plan: starter
-    # Supabase разворачивается отдельно (самостоятельно или через Supabase Cloud).
-    # Подключение через переменные SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY выше.
+      - key: RUST_LOG
+        value: info
