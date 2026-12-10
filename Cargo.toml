@@ -1,16 +1,16 @@
 [package]
 name = "amoore-ai-rust"
-version = "6.2.0"
+version = "6.5.1"
 edition = "2021"
 rust-version = "1.88"
-description = "amoore — Telegram-бот на Rust (вебхук + Groq)"
+description = "amoore — Telegram-бот на Rust (вебхук, Groq/OpenRouter/Gemini, Telegram Business)"
 
 # Только стабильный Rust. Никаких nightly-фич; транзитивные зависимости с edition2024 собираются на rust:1.88.
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync"] }
 # Вебхук принимаем сами через axum; TLS — rustls (без системного OpenSSL).
 axum = { version = "0.7", default-features = false, features = ["http1", "tokio", "json"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"

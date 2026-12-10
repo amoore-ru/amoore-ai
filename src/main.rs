@@ -3,6 +3,7 @@
 mod ai_logic;
 mod config;
 mod db_bridge;
+mod persona;
 mod tg_api;
 mod tg_handlers;
 
@@ -50,7 +51,7 @@ async fn health(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
 }
 
 async fn root() -> &'static str {
-    "amoore bot (rust) is running 🤖"
+    "amoore bot (rust) is running"
 }
 
 async fn shutdown_signal() {
@@ -67,7 +68,10 @@ async fn main() -> Result<()> {
     let cfg = Config::from_env()?;
     let tg = Tg::new(&cfg.bot_token);
     let db = Arc::new(DbBridge::new(cfg.supabase_url.clone(), cfg.supabase_key.clone()));
-    let ai = AiLogic::new(cfg.groq_keys.clone());
+    let ai = AiLogic::new(cfg.groq_keys.clone(), cfg.openrouter_keys.clone(), cfg.gemini_keys.clone(), cfg.openrouter_model.clone(), cfg.gemini_model.clone());
+    if !ai.has_keys() {
+        tracing::warn!("не задан ни один ключ ИИ (GROQ_API_KEY / OPENROUTER_API_KEY / GEMINI_API_KEY)");
+    }
     let port = cfg.port;
 
     let (bot_id, bot_username) = match tg.me().await {
@@ -81,8 +85,26 @@ async fn main() -> Result<()> {
         }
     };
     db.clone().spawn_heartbeat_loop();
+    if let Err(e) = tg.reset_menu_button().await {
+        tracing::warn!("setChatMenuButton: {e}");
+    }
+    // меню команд: только /start и /settings
+    if let Err(e) = tg.set_commands(&[("start", "Начать"), ("settings", "Настройки бота")]).await {
+        tracing::warn!("setMyCommands: {e}");
+    }
 
     let state = Arc::new(AppState::new(cfg, tg, db, ai, bot_id, bot_username));
+    // память диалога в RAM: забываем чаты, где давно не писали
+    let st_gc = state.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+            let n = st_gc.ai.history().purge_idle(crate::ai_logic::HISTORY_TTL);
+            if n > 0 {
+                tracing::debug!("забыто чатов: {n}");
+            }
+        }
+    });
     let app = Router::new()
         .route("/webhook", post(webhook))
         .route("/health", get(health))

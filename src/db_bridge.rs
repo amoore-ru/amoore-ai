@@ -1,6 +1,8 @@
-//! Мост к Supabase REST (аналог db_bridge.py). Сейчас перенесено: нормализация SUPABASE_URL,
-//! is_online (bot_status), heartbeat (upsert раз в 5 минут), register_subscriber.
+//! Мост к Supabase REST (аналог db_bridge.py): нормализация SUPABASE_URL, is_online (bot_status), heartbeat,
+//! register_subscriber; v6.5 — настройки тона (bot_settings), память (user_memory, bot_prefs), клиенты Business, коды привязки, логи.
 //! Любая ошибка БД не должна ронять бота: is_online при сбое возвращает true.
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -223,6 +225,142 @@ impl DbBridge {
         if let Err(e) = res {
             tracing::debug!("register_subscriber: {e}");
         }
+    }
+}
+
+// ---------- v6.5: настройки, память, Business, привязка, логи ----------
+impl DbBridge {
+    /// GET к PostgREST → массив строк; None при любой ошибке (БД не должна ронять бота).
+    async fn rows(&self, path: &str) -> Option<Vec<serde_json::Value>> {
+        if !self.enabled() {
+            return None;
+        }
+        let res = self.auth(self.http.get(format!("{}/rest/v1/{}", self.url, path))).timeout(Duration::from_secs(5)).send().await;
+        match res {
+            Ok(r) if r.status().as_u16() == 200 => r.json::<Vec<serde_json::Value>>().await.ok(),
+            Ok(r) => {
+                tracing::debug!("{path}: HTTP {}", r.status().as_u16());
+                None
+            }
+            Err(e) => {
+                tracing::debug!("{path}: {}", e.without_url());
+                None
+            }
+        }
+    }
+
+    /// POST (upsert/insert) → true при успехе.
+    async fn post(&self, path: &str, prefer: &str, body: serde_json::Value) -> bool {
+        if !self.enabled() {
+            return false;
+        }
+        let res = self
+            .auth(self.http.post(format!("{}/rest/v1/{}", self.url, path)))
+            .header("Prefer", prefer)
+            .json(&body)
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await;
+        match res {
+            Ok(r) if r.status().is_success() => true,
+            Ok(r) => {
+                tracing::debug!("{path}: HTTP {}", r.status().as_u16());
+                false
+            }
+            Err(e) => {
+                tracing::debug!("{path}: {}", e.without_url());
+                false
+            }
+        }
+    }
+
+    /// Привязанный к Telegram аккаунт amoore id (profiles.telegram_id → id).
+    pub async fn profile_id_by_telegram(&self, tg_id: i64) -> Option<String> {
+        let rows = self.rows(&format!("profiles?telegram_id=eq.{tg_id}&select=id&limit=1")).await?;
+        rows.first()?.get("id")?.as_str().map(|s| s.to_string())
+    }
+
+    /// Строка bot_settings (mode = "private" | "business").
+    pub async fn bot_settings(&self, user_id: &str, mode: &str) -> Option<serde_json::Value> {
+        let rows = self.rows(&format!("bot_settings?user_id=eq.{user_id}&mode=eq.{mode}&select=*&limit=1")).await?;
+        rows.into_iter().next()
+    }
+
+    pub async fn save_bot_settings(&self, user_id: &str, mode: &str, row: serde_json::Value) -> bool {
+        let mut r = row;
+        r["user_id"] = serde_json::json!(user_id);
+        r["mode"] = serde_json::json!(mode);
+        self.post("bot_settings?on_conflict=user_id,mode", "resolution=merge-duplicates,return=minimal", r).await
+    }
+
+    /// Запоминание включено, если строки нет (по умолчанию — да).
+    pub async fn memory_enabled(&self, user_id: &str) -> bool {
+        match self.rows(&format!("bot_prefs?user_id=eq.{user_id}&select=memory_enabled&limit=1")).await {
+            Some(rows) => rows.first().and_then(|r| r.get("memory_enabled")).and_then(|v| v.as_bool()).unwrap_or(true),
+            None => true,
+        }
+    }
+
+    pub async fn set_memory(&self, user_id: &str, on: bool) -> bool {
+        self.post("bot_prefs?on_conflict=user_id", "resolution=merge-duplicates", serde_json::json!({ "user_id": user_id, "memory_enabled": on })).await
+    }
+
+    pub async fn facts(&self, user_id: &str) -> Vec<String> {
+        self.rows(&format!("user_memory?user_id=eq.{user_id}&select=fact&order=created_at.desc&limit=50"))
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|r| r.get("fact").and_then(|v| v.as_str()).map(|s| s.to_string()))
+            .collect()
+    }
+
+    /// Дубликаты (по lower(fact)) игнорируются на уровне БД; лишнее сверх 50 вытесняет триггер.
+    pub async fn add_facts(&self, user_id: &str, facts: &[String]) -> bool {
+        if facts.is_empty() {
+            return true;
+        }
+        let body: Vec<serde_json::Value> = facts.iter().map(|f| serde_json::json!({ "user_id": user_id, "fact": truncate_chars(f, 300) })).collect();
+        self.post("user_memory?on_conflict=user_id,fact_key", "resolution=ignore-duplicates,return=minimal", serde_json::Value::Array(body)).await
+    }
+
+    /// true — клиент пишет владельцу впервые (по БД, переживает перезапуск); None — БД недоступна.
+    pub async fn first_contact(&self, owner_tg: i64, client_chat: i64) -> Option<bool> {
+        if !self.enabled() {
+            return None;
+        }
+        let res = self
+            .auth(self.http.post(format!("{}/rest/v1/business_clients?on_conflict=owner_tg,client_chat_id", self.url)))
+            .header("Prefer", "resolution=ignore-duplicates,return=representation")
+            .json(&serde_json::json!({ "owner_tg": owner_tg, "client_chat_id": client_chat }))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .ok()?;
+        if !res.status().is_success() {
+            return None;
+        }
+        let rows = res.json::<Vec<serde_json::Value>>().await.ok()?;
+        Some(!rows.is_empty())
+    }
+
+    /// 6-значный код привязки Telegram (живёт 15 минут, вводится в профиле amoore id).
+    pub async fn create_link_code(&self, tg_id: i64) -> Option<String> {
+        for _ in 0..4 {
+            let n = RandomState::new().build_hasher().finish() % 1_000_000;
+            let code = format!("{n:06}");
+            let ok = self.post("tg_link_codes", "return=minimal", serde_json::json!({ "code": code, "telegram_id": tg_id })).await;
+            if ok {
+                return Some(code);
+            }
+        }
+        None
+    }
+
+    /// Запись в bot_logs (best effort).
+    pub async fn log(&self, level: &str, reason: &str, details: &str) {
+        let _ = self
+            .post("bot_logs", "return=minimal", serde_json::json!({ "level": level, "reason": truncate_chars(reason, 80), "details": truncate_chars(details, 2000) }))
+            .await;
     }
 }
 
