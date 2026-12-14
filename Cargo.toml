@@ -1,6 +1,6 @@
 [package]
 name = "amoore-ai-rust"
-version = "6.5.1"
+version = "6.5.2"
 edition = "2021"
 rust-version = "1.88"
 description = "amoore — Telegram-бот на Rust (вебхук, Groq/OpenRouter/Gemini, Telegram Business)"

@@ -1,4 +1,4 @@
-# Render Blueprint — amoore-ai-rust (v6.5.1).
+# Render Blueprint — amoore-ai-rust (v6.5.2).
 # Версия для репозитория, где в КОРНЕ лежит содержимое папки amoore-ai-rust/ (Dockerfile, Cargo.toml, src/) — рекомендуемый вариант.
 # Render → New → Blueprint → выбрать репозиторий → Apply. Секреты (sync: false) Render спросит при создании.
 services:

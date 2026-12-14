@@ -177,7 +177,7 @@ fn btn(text: &str, data: &str) -> Value {
     json!({ "text": text, "callback_data": data })
 }
 fn home() -> (String, Value) {
-    ("✨ amoore\n\nПросто пишите мне. Характер настраивается ниже.".into(), json!({ "inline_keyboard": [[btn("⚙️ Настройки", "menu")]] }))
+    ("✨ amoore\n\nПросто пишите мне. Характер настраивается ниже.".into(), json!({ "inline_keyboard": [[btn("⚙️ Настройки", "settings")]] }))
 }
 fn menu() -> (String, Value) {
     ("⚙️ Настройки\n\nВыберите раздел".into(), json!({ "inline_keyboard": [
@@ -202,6 +202,15 @@ fn ask(m: Mode, i: usize, cur: i64) -> (String, Value) {
 fn memory(on: bool) -> (String, Value) {
     (format!("🧠 Память бота\n\nСейчас: {}", if on { "включена ✅" } else { "выключена 🚫" }),
      json!({ "inline_keyboard": [[btn(if on { "🚫 Выключить" } else { "✅ Включить" }, if on { "mem:0" } else { "mem:1" })], [btn("⬅️ Назад", "menu")]] }))
+}
+/// Экран для Telegram, не привязанного к amoore id: код привязки вместо молчания (раньше кнопка «Настройки» у таких людей «не работала»).
+fn link_screen(code: &str) -> (String, Value) {
+    (format!("🔗 Сначала привяжем Telegram к amoore id\n\nОткройте amoore → профиль → раздел «Telegram» и введите код:\n\n{code}\n\nКод действует 15 минут. После привязки здесь появятся настройки: Личные сообщения, Business и Память."),
+     json!({ "inline_keyboard": [[btn("🔄 Я ввёл(а) код", "settings")], [btn("⬅️ Назад", "home")]] }))
+}
+fn link_failed() -> (String, Value) {
+    ("⚠️ Не получилось создать код привязки. Попробуйте ещё раз через минуту.".into(),
+     json!({ "inline_keyboard": [[btn("🔄 Повторить", "settings")], [btn("⬅️ Назад", "home")]] }))
 }
 async fn load(st: &AppState, uid: &str, m: Mode) -> Persona {
     st.db.bot_settings(uid, m.as_str()).await.map(|r| Persona::from_row(&r)).unwrap_or_default()
@@ -311,9 +320,12 @@ async fn cmd_start(st: &AppState, chat_id: i64, user_id: i64, first_name: &str) 
         private_system(&persona, first_name, &[], "")
     );
     match st.ai.once(&sys, "/start", 0.8).await {
-        // убирает старую нижнюю клавиатуру, сохранённую в Telegram у пользователя
+        // v6.5.2: у бота нет нижней клавиатуры вообще. remove_keyboard стирает ту, что осталась в клиенте от старых версий
         Ok(t) => { let _ = st.tg.send_remove_keyboard(chat_id, &t).await; }
-        Err(e) => st.alert_owner("ИИ недоступен (/start)", &e.to_string()).await,
+        Err(e) => {
+            st.alert_owner("ИИ недоступен (/start)", &e.to_string()).await;
+            let _ = st.tg.send_remove_keyboard(chat_id, "✨ amoore на связи").await;   // клавиатуру убираем в любом случае
+        }
     }
     let (t, kb) = home();
     let _ = st.tg.send_keyboard(chat_id, &t, kb).await;
@@ -348,11 +360,29 @@ async fn handle_callback(st: &Arc<AppState>, cq: CallbackQuery) {
     let (Some(from), Some(msg), Some(data)) = (cq.from.as_ref(), cq.message.as_ref(), cq.data.as_deref()) else { return };
     if !msg.chat.is_private() { return; }
     st.pending.lock().unwrap().remove(&from.id);
-    let Some(uid) = st.db.profile_id_by_telegram(from.id).await else { return };
     let mode = |c: &str| if c == "b" { Mode::Business } else { Mode::Private };
+    // «Назад» на главный экран работает без привязки аккаунта
+    let uid = match st.db.profile_id_by_telegram(from.id).await {
+        Some(u) => u,
+        None => {
+            let (text, kb) = if data == "home" {
+                home()
+            } else {
+                match st.db.create_link_code(from.id).await {
+                    Some(code) => link_screen(&code),
+                    None => {
+                        st.alert_owner("Код привязки не создан", "tg_link_codes: ошибка записи (кнопка «Настройки»)").await;
+                        link_failed()
+                    }
+                }
+            };
+            edit_or_send(st, msg.chat.id, msg.message_id, &text, kb).await;
+            return;
+        }
+    };
     let (text, kb) = match data.split(':').collect::<Vec<_>>().as_slice() {
         ["home"] => home(),
-        ["menu"] => menu(),
+        ["settings"] | ["menu"] => menu(),
         ["m", c] => screen(mode(c), &load(st, &uid, mode(c)).await),
         ["e", c, i] => {
             let Some(i) = i.parse::<usize>().ok().filter(|i| *i < 4) else { return };
@@ -367,8 +397,18 @@ async fn handle_callback(st: &Arc<AppState>, cq: CallbackQuery) {
         }
         _ => menu(),
     };
-    if let Err(e) = st.tg.edit_keyboard(msg.chat.id, msg.message_id, &text, kb).await {
-        tracing::debug!("editMessageText: {e}");
+    edit_or_send(st, msg.chat.id, msg.message_id, &text, kb).await;
+}
+
+/// Редактирует сообщение с кнопкой; если Telegram не дал (сообщение удалено/слишком старое) — шлёт новое.
+/// Ответ «message is not modified» (повторное нажатие) — не ошибка.
+async fn edit_or_send(st: &AppState, chat_id: i64, message_id: i64, text: &str, kb: Value) {
+    if let Err(e) = st.tg.edit_keyboard(chat_id, message_id, text, kb.clone()).await {
+        if e.to_string().contains("not modified") {
+            return;
+        }
+        tracing::warn!("editMessageText: {e}");
+        let _ = st.tg.send_keyboard(chat_id, text, kb).await;
     }
 }
 
@@ -626,6 +666,31 @@ mod tests {
     fn russian_aliases_map_to_commands() {
         assert_eq!(parse_command("/старт").unwrap().0, "/start");
         assert_eq!(parse_command("/настройки").unwrap().0, "/settings");
+    }
+
+    fn cb_data(v: &Value) -> Vec<String> {
+        v["inline_keyboard"].as_array().unwrap().iter().flat_map(|r| r.as_array().unwrap().iter().map(|b| b["callback_data"].as_str().unwrap().to_string())).collect()
+    }
+
+    #[test]
+    fn home_button_sends_settings_callback_and_has_no_reply_keyboard() {
+        let (_, kb) = home();
+        assert_eq!(cb_data(&kb), vec!["settings"]);
+        assert!(kb.get("keyboard").is_none() && kb.get("resize_keyboard").is_none());
+    }
+
+    #[test]
+    fn settings_menu_has_three_sections_and_back() {
+        let (t, kb) = menu();
+        assert!(t.contains("Настройки"));
+        assert_eq!(cb_data(&kb), vec!["m:p", "m:b", "mem", "home"]);
+    }
+
+    #[test]
+    fn link_screen_contains_code_and_back() {
+        let (t, kb) = link_screen("123456");
+        assert!(t.contains("123456"));
+        assert!(cb_data(&kb).contains(&"home".to_string()));
     }
 
     #[test]
