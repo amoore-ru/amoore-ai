@@ -465,7 +465,7 @@ impl AiLogic {
         }
         for key in self.or_pool.ordered() { targets.push((OPENROUTER_URL, key, self.or_model.clone())); }
         for (url, key, model) in targets {
-            let body = fast(model, serde_json::json!({ "model": model, "messages": msgs, "temperature": 0.8, "max_tokens": MAX_TOKENS, "stream": true }));
+            let body = fast(&model, serde_json::json!({ "model": model, "messages": msgs, "temperature": 0.8, "max_tokens": MAX_TOKENS, "stream": true }));
             let Ok(mut resp) = self.http.post(url).bearer_auth(key).json(&body).timeout(Duration::from_secs(60)).send().await else { continue };
             if !resp.status().is_success() { continue; }
             let (mut parser, mut raw, mut sent) = (SseParser::default(), String::new(), String::new());
