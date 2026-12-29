@@ -288,11 +288,18 @@ async fn incoming(st: &AppState, msg: &Message) -> Incoming {
 }
 
 /// После ответа: выжимка вытесненной части диалога и (раз в N реплик) факты о человеке в user_memory.
-async fn after_reply(st: Arc<AppState>, key: i64, uid: Option<String>, dropped: Vec<ChatMessage>) {
+pub(crate) async fn after_reply(st: Arc<AppState>, key: i64, uid: Option<String>, dropped: Vec<ChatMessage>) {
     if !dropped.is_empty() {
         let prev = st.ai.history().summary(key);
         match st.ai.summarize(&prev, &dropped).await {
-            Ok(s) => st.ai.history().set_summary(key, s),
+            Ok(s) => {
+                if let Some(u) = &uid {
+                    if st.db.memory_enabled(u).await {
+                        st.db.save_summary(key, &s).await;
+                    }
+                }
+                st.ai.history().set_summary(key, s)
+            }
             Err(e) => tracing::debug!("выжимка: {e}"),
         }
     }
@@ -640,11 +647,24 @@ async fn handle_message(st: &Arc<AppState>, msg: Message) {
         Some(u) if st.db.memory_enabled(u).await => st.db.facts(u).await,
         _ => Vec::new(),
     };
+    if let Some(u) = &uid {
+        if st.ai.history().get(chat_id).is_empty() {
+            st.ai.history().restore(chat_id, st.db.recent_chat(u).await);
+            if st.db.memory_enabled(u).await {
+                if let Some(s) = st.db.load_summary(chat_id).await {
+                    st.ai.history().set_summary(chat_id, s);
+                }
+            }
+        }
+    }
     let summary = st.ai.history().summary(chat_id);
-    let sys = private_system(&persona, &first_name, &facts, &summary);
+    let sys = private_system(&persona, &first_name, &facts, &summary) + crate::ai_logic::answer_rules() + &st.db.news_block().await;
     match st.ai.reply(chat_id, &sys, &text).await {
         Ok(r) => {
             send_logged(st, chat_id, &r.text, None).await;
+            if let Some(u) = &uid {
+                st.db.save_exchange(u, "telegram", &text, &r.text).await;
+            }
             tokio::spawn(after_reply(st.clone(), chat_id, uid, r.dropped));
         }
         Err(e) => st.alert_owner("ИИ недоступен", &e.to_string()).await,

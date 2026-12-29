@@ -3,6 +3,7 @@
 mod ai_logic;
 mod config;
 mod db_bridge;
+mod http_api;
 mod persona;
 mod tg_api;
 mod tg_handlers;
@@ -109,6 +110,7 @@ async fn main() -> Result<()> {
         .route("/webhook", post(webhook))
         .route("/health", get(health))
         .route("/", get(root))
+        .route("/api/v1/chat", post(http_api::chat).options(http_api::preflight))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;

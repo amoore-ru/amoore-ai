@@ -81,6 +81,7 @@ pub struct InlineQuery {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
 pub struct BusinessConnection {
     pub id: String,
     pub user: User,
@@ -111,6 +112,7 @@ pub fn truncate_chars(text: &str, max: usize) -> String {
 }
 
 /// Экранирование для parse_mode=HTML (& < >).
+#[cfg(test)]
 pub fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }

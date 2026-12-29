@@ -21,7 +21,7 @@ pub const FALLBACK_KEEP_LAST: usize = 3;
 pub const DEFAULT_COOLDOWN: Duration = Duration::from_secs(60);
 pub const DEAD_KEY_COOLDOWN: Duration = Duration::from_secs(3600);
 pub const MODEL_DOWN_FOR: Duration = Duration::from_secs(3600);
-pub const CHAT_MODELS: [&str; 2] = ["openai/gpt-oss-120b", "openai/gpt-oss-20b"];
+pub const CHAT_MODELS: [&str; 2] = ["openai/gpt-oss-20b", "openai/gpt-oss-120b"];
 
 /// Сколько последних сообщений диалога (user + assistant) хранится в памяти процесса на чат.
 pub const HISTORY_LIMIT: usize = 20;
@@ -39,6 +39,14 @@ pub const STT_MODEL: &str = "whisper-large-v3-turbo";
 pub const HISTORY_TTL: Duration = Duration::from_secs(6 * 3600);
 pub const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
 pub const GROQ_STT_URL: &str = "https://api.groq.com/openai/v1/audio/transcriptions";
+
+/// gpt-oss на Groq по умолчанию долго рассуждает: просим «low», чтобы отвечать быстрее и тратить меньше токенов.
+fn fast(model: &str, mut body: serde_json::Value) -> serde_json::Value {
+    if model.starts_with("openai/gpt-oss") && !model.ends_with(":free") {
+        body["reasoning_effort"] = "low".into();
+    }
+    body
+}
 
 /// Убирает блоки <think>…</think> (и незакрытый хвост) и крайние пробелы.
 pub fn clean_reply(raw: &str) -> String {
@@ -81,6 +89,15 @@ impl History {
             Some(m) => m.msgs.iter().cloned().collect::<Vec<ChatMessage>>(),
             None => Vec::new(),
         }
+    }
+
+    /// Восстановление после перезапуска: только если в RAM по ключу пусто.
+    pub fn restore(&self, chat_id: i64, msgs: Vec<ChatMessage>) {
+        let mut map = self.map.lock().unwrap();
+        let m = map.entry(chat_id).or_default();
+        if !m.msgs.is_empty() { return; }
+        m.touched = Some(Instant::now());
+        m.msgs.extend(msgs.into_iter().skip_while(|x| x.role != "user"));
     }
 
     pub fn summary(&self, chat_id: i64) -> String {
@@ -305,12 +322,12 @@ impl AiLogic {
             .http
             .post(url)
             .bearer_auth(key)
-            .json(&serde_json::json!({
+            .json(&fast(model, serde_json::json!({
                 "model": model,
                 "messages": msgs,
                 "temperature": temperature,
                 "max_tokens": max_tokens,
-            }))
+            })))
             .timeout(Duration::from_secs(60))
             .send()
             .await;
@@ -439,6 +456,48 @@ impl AiLogic {
     }
 
     /// Ответ модели: Groq, затем OpenRouter, затем Gemini (бесшовно). Ошибка — только если не сработал ни один провайдер.
+    /// Стрим Groq/OpenRouter; если ни один не начал отвечать — обычный роутинг (с Gemini) и нарезка.
+    /// None в канале = ответ завершён. Возвращает отправленный текст и признак полноты.
+    pub async fn chat_stream(&self, msgs: &[ChatMessage], tx: &tokio::sync::mpsc::Sender<Option<String>>) -> Result<(String, bool)> {
+        let mut targets: Vec<(&str, String, String)> = Vec::new();
+        for model in CHAT_MODELS {
+            for key in self.pool.ordered() { targets.push((GROQ_URL, key, model.to_string())); }
+        }
+        for key in self.or_pool.ordered() { targets.push((OPENROUTER_URL, key, self.or_model.clone())); }
+        for (url, key, model) in targets {
+            let body = fast(model, serde_json::json!({ "model": model, "messages": msgs, "temperature": 0.8, "max_tokens": MAX_TOKENS, "stream": true }));
+            let Ok(mut resp) = self.http.post(url).bearer_auth(key).json(&body).timeout(Duration::from_secs(60)).send().await else { continue };
+            if !resp.status().is_success() { continue; }
+            let (mut parser, mut raw, mut sent) = (SseParser::default(), String::new(), String::new());
+            loop {
+                let bytes = match resp.chunk().await { Ok(Some(b)) => b, _ => break };
+                for delta in parser.push(&bytes) {
+                    raw.push_str(&delta);
+                    let part = visible(&raw).strip_prefix(sent.as_str()).unwrap_or("").to_string();
+                    if part.is_empty() { continue; }
+                    if tx.send(Some(part.clone())).await.is_err() { return Ok((sent, false)); }
+                    sent.push_str(&part);
+                }
+                if parser.done { break; }
+            }
+            if !sent.is_empty() {
+                if parser.done { let _ = tx.send(None).await; }
+                return Ok((sent, parser.done));
+            }
+        }
+        let full = clean_reply(&self.chat(msgs, 0.8, MAX_TOKENS).await?);
+        if full.is_empty() { bail!("модель вернула пустой ответ"); }
+        let mut sent = String::new();
+        for c in full.chars().collect::<Vec<_>>().chunks(3) {
+            let part: String = c.iter().collect();
+            if tx.send(Some(part.clone())).await.is_err() { return Ok((sent, false)); }
+            sent.push_str(&part);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let _ = tx.send(None).await;
+        Ok((sent, true))
+    }
+
     pub async fn chat(&self, msgs: &[ChatMessage], temperature: f32, max_tokens: u32) -> Result<String> {
         if !self.has_keys() {
             bail!("не задан ни один ключ ИИ (GROQ_API_KEY / OPENROUTER_API_KEY / GEMINI_API_KEY)");
@@ -723,5 +782,81 @@ mod tests {
     #[test]
     fn offline_instruction_text_is_fixed() {
         assert!(OFFLINE_INSTRUCTION.starts_with("Создатель выключил тебя"));
+    }
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+    #[test]
+    fn history_returns_after_restart() {
+        let h = History::default();
+        h.restore(1, vec![ChatMessage::new("assistant", "x"), ChatMessage::new("user", "я Аня"), ChatMessage::new("assistant", "привет")]);
+        assert_eq!(h.get(1).len(), 2);
+        h.restore(1, vec![ChatMessage::new("user", "дубль")]);
+        assert_eq!(h.get(1)[0].content, "я Аня");
+    }
+}
+
+/// Общие правила качества ответа для лички в Telegram и приложения. Личность задаёт persona.json.
+pub fn answer_rules() -> &'static str {
+    "\n\nКак отвечать: сначала суть, потом детали. Отвечай на языке собеседника. Не повторяй вопрос и не начинай с пустых вступлений. \
+     Учитывай сказанное раньше в беседе. Если не знаешь или не уверена, скажи прямо и не выдумывай факты, ссылки и цифры. \
+     Если вопрос неясен, задай один уточняющий вопрос. Длину подбирай под вопрос: на короткий отвечай коротко."
+}
+
+/// Разбор SSE провайдера (формат OpenAI-совместимый): чанки сети могут рвать строки и символы.
+#[derive(Default)]
+pub struct SseParser { buf: Vec<u8>, pub done: bool }
+
+impl SseParser {
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<String> {
+        self.buf.extend_from_slice(bytes);
+        let mut out = Vec::new();
+        while let Some(i) = self.buf.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=i).collect();
+            let line = String::from_utf8_lossy(&line);
+            let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else { continue };
+            if data == "[DONE]" { self.done = true; continue; }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else { continue };
+            if let Some(t) = v["choices"][0]["delta"]["content"].as_str() {
+                if !t.is_empty() { out.push(t.to_string()); }
+            }
+        }
+        out
+    }
+}
+
+/// Текст без <think> и без начатого, но не дописанного тега.
+fn visible(raw: &str) -> String {
+    let mut s = clean_reply(raw);
+    if let Some(i) = s.rfind('<') {
+        if "<think>".starts_with(&s[i..]) { s.truncate(i); }
+    }
+    s.truncate(s.trim_end().len());
+    s
+}
+
+#[cfg(test)]
+mod sse_tests {
+    use super::*;
+    #[test]
+    fn three_provider_chunks_give_three_deltas() {
+        let mut p = SseParser::default();
+        let mut got = Vec::new();
+        for d in ["а", "б", "в"] {
+            let line = format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{d}\"}}}}]}}\n\n");
+            let (x, y) = line.as_bytes().split_at(line.len() / 2);
+            got.extend(p.push(x));
+            got.extend(p.push(y));
+        }
+        p.push(b"data: [DONE]\n");
+        assert_eq!(got, ["а", "б", "в"]);
+        assert!(p.done);
+    }
+    #[test]
+    fn think_block_is_hidden() {
+        assert_eq!(visible("да <thi"), "да");
+        assert_eq!(visible("<think>x"), "");
     }
 }

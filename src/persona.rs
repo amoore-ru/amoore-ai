@@ -231,7 +231,7 @@ mod tests {
         let pe = Persona { website_url: "http://evil.example".into(), company_name: "X".into(), ..Persona::default() };
         assert!(!build_system_prompt(Mode::Business, &pe, "", &[], "").contains("evil.example"));
         assert!(!is_https("javascript:alert(1)"));
-        assert!(is_https("https://amoore.ru"));
+        assert!(is_https("https://amoore.cc.cd"));
     }
 
     #[test]
